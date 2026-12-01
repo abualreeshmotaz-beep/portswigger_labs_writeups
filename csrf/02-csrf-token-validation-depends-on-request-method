@@ -1,0 +1,79 @@
+# CSRF Where Token Validation Depends On Request Method
+
+**Lab:** CSRF where token validation depends on request method (Practitioner)
+**Category:** Cross-Site Request Forgery (CSRF)
+
+## Problem
+The email change functionality (`/my-account/change-email`) attempts to
+defend against CSRF using a `csrf` token parameter, but the server only
+validates that token when the request is sent as **POST**. If the exact
+same action is submitted as a **GET** request instead, the token check is
+skipped entirely, allowing the request to succeed without a valid token.
+
+## Analysis
+For a CSRF attack to be possible, three conditions need to hold:
+- **A relevant action:** changing a user's email address
+- **Cookie-based session handling:** the session is identified purely by
+  the `session` cookie, sent automatically by the browser
+- **No unpredictable request parameters the attacker can't guess:** the
+  `csrf` token normally defeats this, but switching the request method to
+  GET bypasses the check that enforces it
+
+## Discovery
+1. Logged in with `wiener:peter` and submitted the "Update email" form
+   through Burp's browser, capturing the resulting POST request in
+   Proxy history.
+2. Sent the request to Burp Repeater.
+3. Tampered with the `csrf` parameter value and resent — the request was
+   **rejected**, confirming the token is checked on POST.
+4. Used **Change request method** (right-click context menu) to convert
+   the same request into a **GET** request.
+5. Resent it — the server accepted the request **without validating the
+   csrf token at all**, since GET requests skip that check.
+
+## Exploitation
+Built an auto-submitting HTML form that sends the email-change request
+as a GET, so the `csrf` parameter is never required:
+
+```html
+<html>
+<body>
+<h1>Hello World!</h1>
+<iframe style="display:none" name="csrf-iframe"></iframe>
+<form action="https://target-acee1f521e65f40d80e4b992006a0005.web-security-academy.net/my-account/change-email"
+      method="GET" target="csrf-iframe" id="csrf-form">
+    <input type="hidden" name="email" value="test5@test.ca">
+</form>
+<script>document.getElementById("csrf-form").submit()</script>
+</body>
+</html>
+```
+
+Key details:
+- `method="GET"` is the core of the bypass — it's what causes the
+  server to skip csrf-token validation.
+- No `csrf` parameter is included at all, since it isn't needed for GET.
+- `target="csrf-iframe"` keeps the submission invisible to the victim.
+
+## Proof of Concept
+1. Pasted the HTML into the exploit server's Body field and clicked
+   **Store**.
+2. Verified it worked on my own account via **View exploit**, confirming
+   in the resulting request/response that the email changed despite no
+   csrf token being present.
+3. Changed the email value to one not already associated with an
+   existing account.
+4. Stored the exploit again and clicked **Deliver to victim** — the
+   victim's email address was changed, confirming the lab objective.
+
+## Remediation
+- Validate the CSRF token on **every state-changing request**,
+  regardless of HTTP method — never make the check conditional on
+  method.
+- As a stronger baseline, reject state-changing actions (like changing
+  account data) submitted via GET entirely; GET requests should be
+  side-effect-free by design (idempotent, per HTTP semantics).
+- Set the session cookie with `SameSite=Lax` or `SameSite=Strict` as a
+  defense-in-depth layer.
+- Avoid relying on a single mechanism (token-only) — combine CSRF
+  tokens with proper method restrictions and Origin/Referer checks.
