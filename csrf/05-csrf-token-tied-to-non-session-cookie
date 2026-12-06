@@ -1,0 +1,132 @@
+# CSRF Where Token Is Tied To Non-Session Cookie
+
+**Lab:** CSRF where token is tied to non-session cookie (Practitioner)
+**Category:** Cross-Site Request Forgery (CSRF)
+
+## Problem
+The email change functionality (`/my-account/change-email`) validates the
+`csrf` token against a separate `csrfKey` cookie — but that cookie is
+**not integrated into the site's session handling**. It isn't tied to
+the user's `session` cookie, so an attacker only needs to get their own
+valid `csrfKey`/`csrf` pair delivered into the victim's browser for the
+request to be accepted.
+
+## Analysis
+For a CSRF attack to be possible, three conditions need to hold:
+- **A relevant action:** changing a user's email address
+- **Cookie-based session handling:** the actual login session is
+  identified by the `session` cookie
+- **No unpredictable request parameters the attacker can't guess or
+  supply:** the `csrf` token is checked against `csrfKey`, but since
+  `csrfKey` isn't bound to the session, an attacker-controlled
+  `csrf`/`csrfKey` pair works even once planted on a victim
+
+### Testing CSRF tokens
+1. Removed the CSRF token — rejected (ruled out "no defenses" bypass).
+2. Changed method from POST to GET — rejected (ruled out "method
+   dependent" bypass).
+3. Checked whether the token is tied to the user's session.
+
+### Testing CSRF tokens and CSRF cookies
+1. Checked whether the `csrf` token is tied to the `csrfKey` cookie:
+   - Submitted an invalid `csrf` token → rejected
+   - Submitted a *valid* `csrf` token from another account → rejected
+2. Submitted a valid `csrf` token **together with its matching
+   `csrfKey` cookie**, both from another account → **accepted**
+
+This confirmed the token is checked against the cookie, but neither of
+them is actually checked against the logged-in session.
+
+## Discovery
+1. Logged in as `wiener:peter`, submitted the "Update email" form, and
+   sent the resulting request to Burp Repeater.
+2. Tampered with the `session` cookie → logged out immediately
+   (confirms `session` is the real session identifier).
+3. Tampered with the `csrfKey` cookie instead → request merely rejected
+   with an invalid-token error, **without logging the user out** — a
+   strong signal that `csrfKey` is unrelated to session handling.
+4. In a private/incognito window, logged in as `carlos:montoya`, sent a
+   fresh email-change request to Repeater.
+5. Swapped in `wiener`'s `csrfKey` cookie and `csrf` parameter on
+   `carlos`'s request → **accepted**, proving the token/cookie pair
+   isn't tied to any particular session — any matching pair works for
+   any account.
+6. Needed a way to get an attacker-chosen `csrfKey` cookie set in the
+   victim's browser. Tested the search function and sent a request to
+   Repeater: the search term was reflected unsanitized in a
+   `Set-Cookie` response header — an HTTP header/cookie injection via
+   CRLF (`%0d%0a`) in the `search` parameter.
+
+   PoC URL used to inject the cookie:
+   ```
+   /?search=hat%0d%0aSet-Cookie:%20csrfKey=04WkQgPVzQFtURvOaoJEwc04UjhQb5Gb%3b%20SameSite=None
+   ```
+
+## Exploitation
+The attack needs two steps chained together in the victim's browser:
+1. **Inject** the attacker's own `csrfKey` cookie into the victim's
+   session via the header-injection flaw in the search endpoint.
+2. **Submit** the email-change form using the matching `csrf` token
+   (generated from the attacker's own account) — now valid because the
+   injected `csrfKey` cookie matches it.
+
+```html
+<html>
+<body>
+<h1>Hello World!</h1>
+<form action="https://0a33009903154da184367954005e0013.web-security-academy.net/my-account/change-email"
+      method="post" id="csrf-form">
+    <input type="hidden" name="email" value="test5@test.ca">
+    <input type="hidden" name="csrf" value="UYjqwyyGyrsnr8qGu5adRFltwGbIS8S6">
+</form>
+
+<img src="https://0a33009903154da184367954005e0013.web-security-academy.net/?search=hat%0d%0aSet-Cookie:%20csrfKey=04WkQgPVzQFtURvOaoJEwc04UjhQb5Gb%3b%20SameSite=None"
+     onerror="document.forms[0].submit()">
+</body>
+</html>
+```
+
+Key details:
+- The `csrf` value and the `csrfKey` injected via the `<img>` tag are a
+  **matching pair generated from the attacker's own account** — this
+  is what makes the forged token valid once planted on the victim.
+- The `<img onerror=...>` trick is used instead of an auto-submit
+  `<script>` block run on page load: the cookie injection request must
+  complete (and fail to load as an image, triggering `onerror`) *before*
+  the form submits, so the browser has the forged `csrfKey` cookie in
+  place in time for the POST.
+- `SameSite=None` on the injected cookie ensures it's still sent on the
+  cross-site POST request that follows.
+- No hidden iframe was needed here since the page doesn't need to stay
+  invisible to the victim in the same way — the visible error/404 from
+  the broken `<img>` isn't shown if the request succeeds the way it
+  needs to for the flow to work.
+
+## Proof of Concept
+1. Generated a fresh `csrf`/`csrfKey` pair from my own logged-in
+   session and noted both values.
+2. Built the HTML above with that pair and the planned victim email,
+   pasted it into the exploit server's Body field, and clicked **Store**.
+3. Verified via **View exploit** that the cookie injection fired first
+   and the email-change form submitted successfully afterward.
+4. Generated a new fresh pair, changed the email to one not already
+   associated with an existing account, and updated the exploit.
+5. Stored the exploit again and clicked **Deliver to victim** — the
+   victim's email address was changed, confirming the lab objective.
+
+## Remediation
+- Bind the CSRF token/cookie pair to the authenticated session itself,
+  not to a standalone, independently-generated cookie — regenerating
+  `csrfKey` on login and tying it cryptographically to the session
+  prevents an attacker's own valid pair from working on someone else's
+  session.
+- Fix the underlying HTTP header/cookie injection in the search
+  endpoint: strip or reject CR/LF (`\r\n`) characters from any
+  user-controlled input before it's reflected into a response header.
+- Set the session cookie (and ideally `csrfKey`) with
+  `SameSite=Lax`/`Strict` so cross-site requests can't carry them, and
+  avoid `SameSite=None` on any security-relevant cookie unless strictly
+  required.
+- Treat response-header injection and CSRF-token validation as
+  separate, serious issues — either one alone would have blocked this
+  particular attack chain.
