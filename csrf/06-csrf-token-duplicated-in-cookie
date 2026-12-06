@@ -1,0 +1,122 @@
+# CSRF Where Token Is Duplicated In Cookie
+
+**Lab:** CSRF where token is duplicated in cookie (Practitioner)
+**Category:** Cross-Site Request Forgery (CSRF)
+
+## Problem
+The email change functionality (`/my-account/change-email`) uses the
+insecure **"double submit cookie"** CSRF prevention technique: it simply
+checks that the `csrf` body parameter matches the value of the `csrf`
+cookie. It never ties either value to server-side session state, so an
+attacker who can set an arbitrary `csrf` cookie on the victim's browser
+can just send a matching value in the form — any value at all works, as
+long as the two match.
+
+## Analysis
+For a CSRF attack to be possible, three conditions need to hold:
+- **A relevant action:** changing a user's email address
+- **Cookie-based session handling:** the actual login session is
+  identified by the `session` cookie
+- **No unpredictable request parameters the attacker can't guess or
+  supply:** the `csrf` token is only checked against the `csrf` cookie —
+  not against any server-side record — so the attacker can simply choose
+  the value themselves and plant it as a cookie
+
+### Testing CSRF tokens
+1. Removed the CSRF token — rejected.
+2. Changed method from POST to GET — rejected.
+3. Checked whether the token is tied to the user's session.
+
+### Testing CSRF tokens and CSRF cookies
+1. Checked whether the `csrf` body parameter is tied to the `csrf`
+   cookie, or genuinely tied to the session:
+   - Submitted an invalid `csrf` token → rejected
+   - Submitted a valid `csrf` token from another user → rejected
+2. Submitted a valid `csrf` token **together with its matching `csrf`
+   cookie**, both from another user → accepted — confirming the check
+   is purely a double-submit comparison, with nothing tied to the
+   session server-side.
+
+This meant the exploit just needed two things:
+1. Inject an attacker-chosen `csrf` cookie into the victim's browser
+   (HTTP header/cookie injection) — already confirmed possible via the
+   search endpoint.
+2. Send a CSRF request with that same attacker-chosen value as the
+   `csrf` parameter.
+
+## Discovery
+1. Logged in as `wiener:peter`, submitted the "Update email" form, and
+   sent the resulting request to Burp Repeater.
+2. Confirmed the `csrf` body parameter is validated purely by comparing
+   it against the `csrf` cookie — no server-side binding to the session.
+3. Performed a search and sent the resulting request to Repeater: the
+   search term was reflected unsanitized in the `Set-Cookie` response
+   header — the same CRLF header-injection flaw seen in the previous
+   lab, usable here to set an arbitrary `csrf` cookie value.
+
+   PoC URL used to inject the cookie:
+   ```
+   /?search=test%0d%0aSet-Cookie:%20csrf=fake%3b%20SameSite=None
+   ```
+
+## Exploitation
+Chose `hacked` as the shared value for both the injected cookie and the
+submitted token (any string works, since nothing ties it to a real
+session):
+
+```html
+<html>
+    <body>
+        <h1>Hello World!</h1>
+        <form action="https://0a25003904014c148065ad2c00ae00af.web-security-academy.net/my-account/change-email" method="post">
+            <input type="hidden" name="email" value="test5@test.ca">
+            <input type="hidden" name="csrf" value="hacked">
+        </form>
+
+        <img src="https://0a25003904014c148065ad2c00ae00af.web-security-academy.net/?search=hat%0d%0aSet-Cookie:%20csrf=hacked%3b%20SameSite=None" onerror="document.forms[0].submit()">
+    </body>
+</html>
+```
+
+Key details:
+- The `csrf` value (`hacked`) is entirely attacker-chosen — it doesn't
+  need to be stolen or guessed from a real session, since the
+  double-submit check only compares it against the cookie, not against
+  server state.
+- The `<img onerror=...>` trick injects the matching `csrf` cookie via
+  the header-injection flaw first; only once that request fails to load
+  as an image does `onerror` fire and submit the form, ensuring the
+  cookie is in place before the POST goes out.
+- `SameSite=None` on the injected cookie ensures it's still attached to
+  the cross-site POST that follows.
+- No hidden iframe is used — the form just submits in the main page
+  context, which is fine here since nothing needs to look invisible for
+  the attack to succeed.
+
+## Proof of Concept
+1. Built the HTML above with the planned victim email and the shared
+   `csrf`/cookie value.
+2. Pasted it into the exploit server's Body field and clicked **Store**.
+3. Verified via **View exploit** that the cookie injection fired first
+   and the email-change form submitted successfully afterward.
+4. Changed the email to one not already associated with an existing
+   account.
+5. Stored the exploit again and clicked **Deliver to victim** — the
+   victim's email address was changed, confirming the lab objective.
+
+## Remediation
+- Never rely on a plain double-submit cookie pattern alone — tie the
+  CSRF token to the authenticated session server-side (e.g. store the
+  expected token per session) so an attacker can't simply choose and
+  inject their own matching value.
+- Fix the underlying HTTP header/cookie injection in the search
+  endpoint: strip or reject CR/LF (`\r\n`) characters from any
+  user-controlled input before it's reflected into a response header.
+- If a double-submit pattern is used at all, make the cookie
+  `HttpOnly`-protected at the token-generation step is not possible
+  (JS needs to read it to resubmit it), so pair it with signed,
+  session-bound tokens (e.g. HMAC of the session ID) rather than a bare
+  random value an attacker could also set.
+- Set cookies with `SameSite=Lax`/`Strict` by default, and avoid
+  `SameSite=None` on any security-relevant cookie unless strictly
+  required.
