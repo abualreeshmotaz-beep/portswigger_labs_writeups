@@ -1,0 +1,132 @@
+# SameSite Lax Bypass Via Method Override
+
+**Lab:** SameSite Lax bypass via method override (Practitioner)
+**Category:** Cross-Site Request Forgery (CSRF) / Bypassing SameSite Restrictions
+
+## Problem
+The email change functionality (`/my-account/change-email`) has no CSRF
+token at all, but the session cookie is set with the browser's **default
+`SameSite=Lax`** restriction (the site never explicitly specifies a
+`SameSite` attribute on login). Normally this would be enough to stop a
+cross-site **POST** from carrying the session cookie. However, the
+endpoint also supports a `_method` override parameter that lets a
+**GET** request be treated as a POST — and `Lax` cookies **are** sent on
+cross-site top-level-navigation GET requests, which reopens the door to
+CSRF.
+
+## Analysis
+For a CSRF attack to be possible, three conditions need to hold:
+- **A relevant action:** changing a user's email address
+- **Cookie-based session handling:** the session cookie is sent
+  automatically, with no explicit `SameSite` attribute set at login —
+  so the browser defaults to `Lax`
+- **No unpredictable request parameters:** there's no CSRF token on this
+  endpoint; the only obstacle is the `SameSite=Lax` cookie policy itself,
+  which blocks cross-site POSTs but **not** cross-site GETs made via a
+  top-level navigation
+
+### Key SameSite=Lax behavior
+`Lax` cookies are withheld on most cross-site requests (including
+cross-site POST, and background requests like `<img>`/`fetch`/`<iframe>`),
+but they **are still sent** when:
+- the request method is GET, **and**
+- the navigation is top-level (i.e. the user's main browser tab actually
+  navigates to the URL — e.g. via `document.location`, a link click, or
+  `window.location`), **not** a background/embedded request
+
+So the attack surface narrows down to: can the state-changing action be
+triggered with a plain top-level GET?
+
+## Discovery
+1. Logged in as `wiener:peter` and changed my own email through the
+   normal UI, then reviewed the request in Burp's Proxy > HTTP history.
+2. Noted that `POST /my-account/change-email` carries **no CSRF token**
+   at all.
+3. Checked the `POST /login` response headers — no explicit `SameSite`
+   attribute set on the `session` cookie, so the browser applies the
+   default `Lax` policy.
+4. Sent the change-email request to Burp Repeater and used **Change
+   request method** to convert it to GET — the server rejected it,
+   since the endpoint only accepts POST.
+5. Tried adding a `_method=POST` override parameter to the query string
+   of the GET request:
+   ```
+   GET /my-account/change-email?email=foo%40web-security-academy.net&_method=POST HTTP/1.1
+   ```
+6. The server accepted this as if it were a real POST. Confirmed in the
+   browser that the email address had actually changed — proving the
+   method-override parameter is honored and lets a GET perform the same
+   state change as POST.
+
+## Exploitation
+Since the request can now be fully expressed as a **top-level-navigation
+GET**, triggering it just requires making the victim's browser navigate
+to that URL — no form submission or hidden iframe needed, since the
+whole attack rides on the URL's query string:
+
+```html
+<html>
+  <body>
+    <form action="https://0a....web-security-academy.net/my-account/change-email" method="GET">
+      <input type="hidden" name="_method" value="POST">
+      <input type="hidden" name="email" value="evil&#64;abnormal&#45;user&#46;net" />
+      <input type="submit" value="Submit request" />
+    </form>
+    <script>
+      history.pushState('', '', '/');
+      document.forms[0].submit();
+    </script>
+  </body>
+</html>
+```
+
+Key details:
+- `method="GET"` on the form turns all the hidden inputs into a query
+  string on submission — producing exactly the
+  `?email=...&_method=POST` URL confirmed earlier.
+- Submitting the form this way **is** a top-level navigation (the whole
+  page navigates to the target URL), which is exactly the condition
+  needed for the `Lax` session cookie to still be attached.
+- `history.pushState('', '', '/')` tidies up the browser's address bar
+  to hide the malicious exploit-server URL before the navigation away
+  (cosmetic — not required for the exploit to function, but keeps the
+  attack less conspicuous).
+- The email value uses HTML entity encoding (`&#64;`, `&#45;`, `&#46;`)
+  for `@`, `-`, and `.` — functionally identical to typing them plainly
+  in the `value` attribute, just obfuscated.
+- No hidden iframe or `target` attribute is used here, unlike the
+  earlier "classic" CSRF labs — this attack *needs* a real top-level
+  navigation for the `Lax` cookie to be sent, so keeping the victim on
+  the attacker's page via an iframe would actually break the bypass.
+
+## Proof of Concept
+1. Pasted the HTML into the exploit server's Body field and clicked
+   **Store**.
+2. Verified it worked on my own account first — confirmed in
+   `/my-account` that the email address changed after visiting the
+   exploit page.
+3. Changed the email value to one not already associated with an
+   existing account.
+4. Stored the exploit again and clicked **Deliver to victim** — the
+   victim's email address was changed, confirming the lab objective.
+
+Note: the lab specifically calls out that the victim uses Chrome, and
+recommends testing with Chrome/Burp's Chromium browser, since default
+`SameSite` handling can differ slightly across browsers.
+
+## Remediation
+- Never allow an HTTP method override (`_method`, `X-HTTP-Method-Override`,
+  etc.) to let a GET request perform the same state-changing action as a
+  POST — GET requests should remain side-effect-free per HTTP semantics,
+  with no exceptions for "convenience" overrides.
+- Explicitly set `SameSite=Strict` on session cookies for
+  security-sensitive applications, rather than relying on the browser's
+  default `Lax` behavior, which still permits some cross-site GET
+  scenarios.
+- Still implement a proper CSRF token validated server-side per session,
+  rather than relying on SameSite cookie attributes as the sole defense
+  — defense-in-depth would have stopped this attack even with the
+  method-override bug present.
+- Audit any endpoint that accepts alternate ways of specifying the HTTP
+  method, and restrict them to internal/trusted use only, if needed at
+  all.
