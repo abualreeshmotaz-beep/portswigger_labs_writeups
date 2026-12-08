@@ -1,0 +1,142 @@
+# SameSite Strict Bypass Via Client-Side Redirect
+
+**Lab:** SameSite Strict bypass via client-side redirect (Practitioner)
+**Category:** Cross-Site Request Forgery (CSRF) / Bypassing SameSite Restrictions
+
+## Problem
+The email change functionality (`/my-account/change-email`) has no CSRF
+token, and the session cookie is set with `SameSite=Strict` — which
+normally blocks it from being sent on **any** cross-site request,
+including top-level navigations (unlike `Lax`, which still allows
+top-level GETs). However, the site has a **client-side redirect gadget**
+on its blog comment confirmation page that dynamically builds a redirect
+path from a query parameter. Because the redirect is triggered by
+JavaScript running on the target's own origin (not by the attacker's
+page directly), the browser treats the resulting navigation as
+same-site, and the session cookie is sent after all.
+
+## Analysis
+For a CSRF attack to be possible, three conditions need to hold:
+- **A relevant action:** changing a user's email address
+- **Cookie-based session handling:** the session cookie is sent
+  automatically, but with `SameSite=Strict` explicitly set at login —
+  blocking ordinary cross-site requests, even top-level GET navigations
+- **No unpredictable request parameters:** no CSRF token exists on this
+  endpoint, so the only real obstacle is the `Strict` cookie policy
+  itself — and a same-site JS redirect gadget sidesteps that entirely
+
+### Why `Strict` normally stops the previous lab's trick
+`SameSite=Strict` withholds the cookie on *every* cross-site request,
+including a top-level navigation initiated directly from an attacker's
+page (unlike `Lax`, which still allows that). So simply sending the
+victim to the target URL via `document.location` from an external page,
+as in the previous lab, isn't enough here — the browser sees that
+navigation as originating cross-site and drops the cookie.
+
+### The gadget
+The blog's comment confirmation page (`/post/comment/confirmation?postId=x`)
+redirects the user client-side (via JavaScript) back to `/post/x` a few
+seconds after posting a comment. Crucially, this redirect:
+- is initiated by code running **on the target's own origin**, and
+- builds its destination path by directly inserting the `postId` query
+  parameter value into the URL, with no sanitization
+
+That combination makes it a same-site redirect gadget abusable for
+arbitrary path/query injection — including a path-traversal sequence
+that points the browser at an entirely different endpoint on the same
+site.
+
+## Discovery
+1. Logged in as `wiener:peter` and changed my own email, then reviewed
+   `POST /my-account/change-email` in Burp's Proxy history — confirmed
+   no CSRF token present.
+2. Checked the `POST /login` response — `Set-Cookie` explicitly
+   specifies `SameSite=Strict` on the session cookie.
+3. Posted an arbitrary blog comment and observed the flow: redirected
+   to `/post/comment/confirmation?postId=x`, then automatically
+   redirected (client-side) back to the post.
+4. Found the redirect logic in the imported
+   `/resources/js/commentConfirmationRedirect.js`, which builds the
+   redirect path straight from the `postId` parameter with no
+   validation.
+5. Tested by visiting
+   `/post/comment/confirmation?postId=foo` directly — the client-side
+   JS redirected to `/post/foo`, confirming direct injection into the
+   constructed path.
+6. Escalated to a path traversal payload:
+   ```
+   /post/comment/confirmation?postId=1/../../my-account
+   ```
+   The browser normalized this to land on `/my-account` — confirming
+   the gadget could redirect to **any** endpoint on the site, not just
+   `/post/...` paths.
+7. Verified the gadget actually carries the session cookie: hosted a
+   simple `document.location = ".../post/comment/confirmation?postId=../my-account"`
+   script on the exploit server (a different origin) and confirmed that,
+   after the client-side redirect fired, I landed on my own logged-in
+   account page — proving the second, same-site-initiated request
+   included the `Strict` session cookie even though the whole chain
+   started from an external site.
+8. Sent `POST /my-account/change-email` to Repeater, used **Change
+   request method** to convert it to GET, and confirmed the endpoint
+   accepts the email change as a GET request too (no CSRF token check
+   either way).
+
+## Exploitation
+Combined the path-traversal redirect gadget with the GET-based
+email-change endpoint, so the single attacker-initiated navigation ends
+up, after the target's own client-side redirect, performing the
+state-changing GET on the target's own origin:
+
+```html
+<script>
+ window.location="https://0ae300f804883aa1810d7a3e00a4006c.web-security-academy.net/post/comment/confirmation?postId=../my-account/change-email?email=te123st%40test.com%26submit=1"
+</script>
+```
+
+Key details:
+- `window.location = "..."` triggers a top-level navigation to the
+  **comment confirmation page**, not directly to the change-email
+  endpoint — this first hop is still cross-site initiated, so on its
+  own it wouldn't carry the `Strict` cookie to a different endpoint.
+- The real trick is that the confirmation page's own client-side JS then
+  performs a **second** navigation, built from the injected `postId`,
+  and this second navigation is initiated by code running on the
+  target's own origin — so the browser attaches the session cookie to
+  it as a same-site request.
+- `postId=../my-account/change-email?email=...&submit=1` uses path
+  traversal (`../`) so the dynamically constructed path resolves to
+  `/my-account/change-email` instead of a `/post/...` path.
+- `%26` URL-encodes the `&` between `email` and `submit` so it doesn't
+  prematurely terminate the `postId` query parameter in the *first*
+  request — it only becomes a real `&` once decoded into the
+  constructed redirect path.
+- `submit=1` is required because the change-email endpoint needs that
+  parameter present to process the GET request as a submission.
+
+## Proof of Concept
+1. Pasted the `<script>` snippet into the exploit server's Body field
+   and clicked **Store**.
+2. Verified it worked on my own account first via **View exploit**,
+   confirming the email changed after the redirect chain completed.
+3. Changed the email value to one not already associated with an
+   existing account.
+4. Stored the exploit again and clicked **Deliver to victim** — after
+   a few seconds (matching the gadget's redirect delay), the victim's
+   email address was changed, confirming the lab objective.
+
+## Remediation
+- Never build a client-side redirect URL directly from unsanitized
+  user-controlled input — validate that `postId` (or any such parameter)
+  is of the expected type/format (e.g. a numeric ID) before using it to
+  construct a path, and reject anything containing path-traversal
+  sequences.
+- Still require a proper, session-bound CSRF token on state-changing
+  endpoints like email change — this would have blocked the final step
+  even with the redirect gadget intact.
+- Avoid relying on `SameSite` cookie attributes as the sole CSRF
+  defense; they reduce risk but same-origin redirect gadgets like this
+  one can still reintroduce cross-site request forgery.
+- Where possible, use server-side redirects (`Location` header) instead
+  of client-side JavaScript redirects for confirmation flows — this
+  removes an entire class of DOM-based open-redirect/gadget issues.
