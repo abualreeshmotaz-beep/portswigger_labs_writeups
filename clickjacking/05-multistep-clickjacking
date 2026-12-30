@@ -1,0 +1,82 @@
+# Lab: Multistep Clickjacking
+
+**Platform:** PortSwigger Web Security Academy
+**Category:** Clickjacking (UI Redressing)
+**Level:** Practitioner
+**Status:** Solved
+
+## Problem
+
+The "Delete account" functionality is protected by two layers:
+1. A CSRF token (as in the basic clickjacking lab).
+2. A **confirmation dialog** — clicking "Delete account" doesn't delete anything immediately; it opens a "Are you sure?" prompt with a "Yes" button, which must also be clicked.
+
+The confirmation step is meant to stop a single accidental or tricked click from causing damage. The goal is to defeat both the CSRF protection (trivially, as before) and the confirmation dialog, using **two chained decoy elements** — "Click me first" and "Click me next" — so the victim unknowingly performs both clicks needed to actually delete the account.
+
+Test credentials: `wiener:peter`
+
+## Discovery / Exploitation
+
+### Why a single decoy isn't enough here
+
+In the earlier basic clickjacking lab, one click on "Delete account" was sufficient. Here, that first click only **opens a confirmation dialog** inside the same framed page — it doesn't delete anything by itself. The real delete action requires a **second** click, on the "Yes" button of that dialog, which appears at a different position after the first click changes the page state.
+
+A single aligned decoy can't handle this, because the target coordinates of the next action change after the first click. The attacker needs two separately positioned decoy elements, delivered in sequence, so the victim's second (unrelated-looking) click lands exactly on "Yes."
+
+### Building the attack
+
+1. Log in as `wiener` and walk through the real flow manually: click "Delete account" → note where the confirmation dialog and its "Yes" button appear.
+2. On the exploit server, build a page with the same invisible iframe technique, but with **two separate decoy `<div>` elements**, each with its own `top`/`left` position:
+   - `.firstClick` — aligned over "Delete account"
+   - `.secondClick` — aligned over "Yes" on the confirmation dialog (only visible/relevant after the first click fires)
+3. Calibrate both positions at a visible opacity:
+   - Align and test "Test me first" against the "Delete account" button.
+   - Click it (in test mode), then re-check "Test me next" against the now-visible "Yes" button, since the dialog shifts the layout.
+4. Once both are aligned, lower opacity, rename both decoys to "Click me first" / "Click me next," and deliver.
+
+## Proof of Concept
+
+```html
+<style>
+    iframe {
+        position: relative;
+        width: 500px;
+        height: 700px;
+        opacity: 0.0001;
+        z-index: 2;
+    }
+    .firstClick, .secondClick {
+        position: absolute;
+        top: 330px;
+        left: 50px;
+        z-index: 1;
+    }
+    .secondClick {
+        top: 285px;
+        left: 225px;
+    }
+</style>
+<div class="firstClick">Click me first</div>
+<div class="secondClick">Click me next</div>
+<iframe src="https://YOUR-LAB-ID.web-security-academy.net/my-account"></iframe>
+```
+
+| Component | Purpose |
+|---|---|
+| Two separate decoy `<div>`s (`.firstClick`, `.secondClick`) | Each decoy is independently positioned over a different real button, since the two clicks happen at different page states |
+| `.firstClick` position | Aligned over the real "Delete account" button — clicking it opens the confirmation dialog inside the (invisible) iframe |
+| `.secondClick` position | Aligned over the real "Yes" confirmation button — this position only matters/lines up correctly *after* the first click has changed the iframe's internal state |
+| `opacity: 0.0001` | Keeps the entire real page invisible throughout both clicks, while both stay clickable |
+| `z-index` layering | Both decoys sit under the iframe, so every click still lands on the real buttons underneath |
+
+**Result:** The victim saw two innocent-looking prompts, "Click me first" and "Click me next." Clicking the first actually pressed "Delete account" (opening the invisible confirmation dialog); clicking the second actually pressed "Yes" on that dialog. The account was deleted, and the lab was solved — proving that a confirmation step alone does not stop clickjacking when an attacker can predict and pre-position for each resulting UI state.
+
+## Remediation
+
+1. **Block framing entirely** with `Content-Security-Policy: frame-ancestors 'none';` (or `X-Frame-Options: DENY`). This is the only reliable fix — it prevents the page (and therefore every subsequent dialog state) from ever being placed in a frame at all, so chaining multiple clicks through it becomes impossible.
+
+2. **Do not treat a confirmation dialog as a clickjacking defense.** It raises the bar slightly (requiring two aligned decoys instead of one) but does not prevent the attack, since an attacker who can frame the page can also frame and pre-position for every subsequent state the page enters.
+
+3. **`SameSite=Lax`/`Strict` cookies** as defense in depth.
+
+4. **For genuinely destructive actions**, consider requiring an out-of-band confirmation that cannot be replicated inside a frame at all — e.g. re-entering the password, or a confirmation link sent to the registered email/phone — rather than an in-page "Yes" button.
