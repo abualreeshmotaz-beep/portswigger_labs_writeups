@@ -1,0 +1,83 @@
+# Lab: Exploiting Clickjacking Vulnerability to Trigger DOM-Based XSS
+
+**Platform:** PortSwigger Web Security Academy
+**Category:** Clickjacking (UI Redressing) + DOM-based XSS
+**Level:** Practitioner
+**Status:** Solved
+
+## Problem
+
+The site has a "Submit feedback" form with a DOM-based XSS vulnerability: a value (such as the `name` field) is reflected unsanitized into the page's DOM after the feedback result is shown, so injected HTML/JS executes in the victim's browser.
+
+Critically, the vulnerable sink only fires **after a click** on the page (not on page load), so a standard reflected-XSS link alone isn't enough — the victim has to actually interact with the page for the payload to execute. This lab asks to combine clickjacking with this XSS to trigger `print()` in the victim's browser purely by tricking them into clicking "Click me."
+
+## Discovery / Exploitation
+
+### Why clickjacking + XSS, not just XSS
+
+Normally, a DOM XSS payload in a URL executes as soon as the victim visits the link. Here, the payload sits in the DOM but isn't triggered until the user performs a click-driven action on the page (submitting feedback, which then displays the "feedback result" area containing the injected markup). A plain malicious link would just show the victim a feedback form — nothing happens unless they click **Submit feedback** themselves.
+
+Clickjacking solves this: frame the feedback page (with the XSS payload already embedded in the URL's query parameters) and trick the victim into clicking what looks like an innocent decoy, which is really the real "Submit feedback" button. The click both submits the form and triggers the DOM sink that renders the injected payload — firing the XSS.
+
+### The payload
+
+The `name` parameter carries the XSS vector:
+```
+<img src=1 onerror=print()>
+```
+This creates an `<img>` tag with a broken `src`, so the `onerror` handler fires immediately when the browser tries (and fails) to load it — calling `print()` to prove script execution (a stand-in for more damaging actions like cookie theft in a real attack).
+
+The other form fields (`email`, `subject`, `message`) are filled with dummy values just to pass validation so the form submits successfully. The URL also includes `#feedbackResult`, an anchor that is part of how the page's own script locates and renders the result div containing the reflected name field.
+
+### Building the attack
+
+1. Go to the exploit server and set the feedback-page URL (with the XSS payload query parameters) as the iframe `src`.
+2. Layer an invisible iframe over a decoy, calibrating with a visible opacity.
+3. Align the decoy precisely over the real "Submit feedback" button.
+4. Test by actually clicking the decoy once in testing mode — a print dialog opening confirms the XSS fired.
+5. Lower the opacity, relabel the decoy "Click me," and deliver to the victim.
+
+## Proof of Concept
+
+```html
+<style>
+    iframe {
+        position: relative;
+        width: 500px;
+        height: 700px;
+        opacity: 0.1;
+        z-index: 2;
+    }
+    div {
+        position: absolute;
+        top: 610px;
+        left: 80px;
+        z-index: 1;
+    }
+</style>
+<div>Click me</div>
+<iframe src="https://YOUR-LAB-ID.web-security-academy.net/feedback?name=<img src=1 onerror=print()>&email=hacker@attacker-website.com&subject=test&message=test#feedbackResult"></iframe>
+```
+
+| Component | Purpose |
+|---|---|
+| `name=<img src=1 onerror=print()>` | DOM XSS payload — executes `print()` as soon as the feedback result containing this name is rendered into the DOM |
+| `email`, `subject`, `message` dummy values | Satisfy form validation so the feedback submission succeeds |
+| `#feedbackResult` | Anchors directly to the result section, matching how the page's client-side script displays/handles the submitted feedback |
+| `opacity: 0.1` → low final value | Calibrate the decoy alignment visually first, then hide the real page |
+| `z-index` layering | Keeps the real "Submit feedback" button clickable on top, decoy visible underneath |
+| `top` / `left` | Aligns "Click me" exactly over the real "Submit feedback" button |
+
+**Result:** The victim saw only "Click me." Clicking it actually submitted the feedback form (with the attacker's XSS payload already in the `name` field) and rendered the result — firing `onerror` and calling `print()` in the victim's browser. The lab was solved.
+
+**Key lesson:** Clickjacking isn't limited to forcing state changes directly — it can be chained with a DOM XSS vulnerability that only triggers on user interaction, turning an otherwise "requires a real click" XSS bug into a one-click, invisible attack.
+
+## Remediation
+
+1. **Block framing** with `Content-Security-Policy: frame-ancestors 'none';` (or `X-Frame-Options: DENY`) — prevents the clickjacking vector entirely, which also prevents it from being chained with other interaction-dependent bugs.
+
+2. **Fix the underlying DOM XSS**: sanitize/HTML-encode any user-controlled value (like `name`) before inserting it into the DOM, rather than relying on the fact that the sink normally requires user interaction to be reached. "It needs a click to trigger" is not a real mitigation — clickjacking shows how trivially that barrier is defeated.
+
+3. **Use safe DOM APIs** (`textContent`, not `innerHTML`) when rendering user-supplied feedback or form field values back into the page.
+
+4. **Content-Security-Policy with script restrictions** (e.g. disallowing inline event handlers like `onerror=`) would have blocked this specific payload even if the XSS sink itself remained unpatched.
